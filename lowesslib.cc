@@ -16,6 +16,7 @@ float solve_intercept(const float *x, const float *y, float x0, float h, int n);
 float histogram_kernel(const float *x, float x0, float h, int n);
 float interact_kernel(const float *x, const float *y, const float *z, float z0, float h, int n);
 float solve_expectile(const float *x, const float *y, float x0, float h, float tau, int n);
+const char *simd_backend();  // simd.cc
 
 
 void verify(bool cond, const char *msg)
@@ -416,6 +417,9 @@ PYBIND11_MODULE(lowesslib, m)
     options.disable_function_signatures(); // Disable auto-generated function signatures
 
     m.doc() = "LOWESS: Locally Weighted Scatter plot Smoothing";
+
+    // Which SIMD backend the kernels were compiled with: "avx2", "neon" or "scalar"
+    m.attr("_simd_backend") = simd_backend();
 
     m.def("smooth", &smooth,
           R"pbdoc(smooth(x, y, bins=100, bandwidth=None, dropna=True)

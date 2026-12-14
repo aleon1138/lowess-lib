@@ -4,14 +4,24 @@ Highly optimized LOWESS utilities for Python
 This is a small python library for evaluating local regression, also known as
 Locally Weighted Scatterplot Smoothing ([LOWESS](https://en.wikipedia.org/wiki/Local_regression)).
 
-It uses [OpenMP](https://www.openmp.org) and [AVX](https://en.wikipedia.org/wiki/AVX-512)
-instructions for best performance.
+It uses [OpenMP](https://www.openmp.org) and SIMD instructions for best
+performance: [AVX2](https://en.wikipedia.org/wiki/Advanced_Vector_Extensions)
+on x86_64 and [NEON](https://en.wikipedia.org/wiki/ARM_architecture_family#Advanced_SIMD_(Neon))
+on arm64 (Apple Silicon, aarch64 Linux). Other platforms fall back to scalar
+code.
 
 ## Requirements
 
 * A C++17 compiler
 * [OpenMP](https://www.openmp.org)
 * [pybind11](https://github.com/pybind/pybind11)
+
+On macOS, Apple clang ships without an OpenMP runtime. Install `libomp` into the
+Python environment you build for (`conda install llvm-openmp`), or with Homebrew
+(`brew install libomp`). The build looks in the active environment first, then
+in Homebrew. To point it elsewhere, set `LIBOMP_PREFIX` for `pip install .` or
+`OMP_PREFIX` for `make`. Without libomp the library still builds, but runs
+single-threaded.
 
 ## Installation
 

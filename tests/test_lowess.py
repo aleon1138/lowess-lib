@@ -47,7 +47,9 @@ def lowess_quantile_2(x, y, bins, tau, h):
 class TestLowess(unittest.TestCase):
 
     def test_smooth_avx_tail(self):
-        x, y, z = generate_data(7)
+        # Fewer points than the narrowest SIMD width (4 for NEON, 8 for AVX2),
+        # so everything goes through the exact scalar tail of simd.cc.
+        x, y, z = generate_data(3)
 
         a = low1.smooth(x, y, bins=x, bandwidth=2.0)
         b = low2.smooth(x, y, bins=x, bandwidth=2.0)

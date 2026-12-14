@@ -6,13 +6,19 @@ code in this repository.
 ## Project Overview
 
 **lowesslib** is a high-performance Python library for LOWESS (Locally Weighted
-Scatterplot Smoothing) implemented in C++17 with AVX2/FMA SIMD and OpenMP
-parallelization. It exposes `smooth()`, `histogram()`, `interact()`, and
+Scatterplot Smoothing) implemented in C++17 with SIMD (AVX2/FMA on x86_64, NEON
+on arm64) and OpenMP parallelization. It exposes `smooth()`, `histogram()`, `interact()`, and
 `expectile()` to Python via pybind11.
 
 ## Build
 
-Requires: C++17 compiler with AVX2/OpenMP support, pybind11.
+Requires: C++17 compiler with OpenMP support, pybind11. Builds on Linux and
+macOS, x86_64 and arm64. Both `Makefile` and `setup.py` choose the SIMD flags from
+the CPU architecture (`-mavx2 -mfma` on x86_64; none on arm64, where NEON is
+baseline). On macOS they also locate libomp: the active Python env first
+(`conda install llvm-openmp`), then Homebrew. Override with
+`make OMP_PREFIX=...` or `LIBOMP_PREFIX=... pip install .`. `make NO_SIMD=1`
+builds the scalar fallback.
 
 ```bash
 git clone https://github.com/aleon1138/lowess-lib.git
@@ -27,7 +33,7 @@ make
 ## Testing
 
 ```bash
-# Build the extension and run both the Python and C++ suites
+# Build the extension and run the test suite
 make test
 
 # Python tests only (requires lowesslib.so in the repo root, i.e. `make`)
@@ -52,12 +58,25 @@ make format   # runs astyle with project flags (-A4 -S -z2 -n -j)
 
 ## Architecture
 
-The library has three C++ source files:
+The library has four C++ source files. All intrinsics are in `simd.cc`;
+`lowess.cc` and `expectile.cc` are platform-neutral and have no `#ifdef`s.
 
-- **`lowess.cc`** — Core SIMD kernel. Contains the AVX2 Gaussian kernel
-  (`_mm256_gauss_kernel_ps`), fast exp approximation, and
-  `solve_intercept_simd()` (weighted least squares). Has scalar fallback for
-  non-AVX systems.
+- **`simd.cc`** / **`inc/simd.h`** — Every platform-specific line. `inc/simd.h`
+  declares the accumulator structs (`coeff_t`, `covar_t`, `wsum_t`) and one
+  function per hot loop (`intercept_sums()`, `histogram_sum()`,
+  `interact_sums()`, `expectile_sums()`). Each function covers the whole array:
+  a vector loop over the largest multiple of the SIMD width, then a scalar tail
+  using the exact `gauss_kernel()`. The backend is chosen at compile time:
+  AVX2+FMA (8 lanes), NEON (4 lanes), or scalar (`-DLOWESSLIB_NO_SIMD`, or
+  any other CPU). The module attribute `lowesslib._simd_backend` reports which.
+
+  Both vector backends approximate `exp()` with the same bit trick and the same
+  `FAST_EXP_SCALE`/`FAST_EXP_BIAS` constants. NEON's `vcvtnq_s32_f32` rounds
+  the same way as `_mm256_cvtps_epi32`, so AVX2 and NEON produce bit-identical
+  kernel weights. Any new backend must keep that, and must honour
+  `GAUSS_CUTOFF` the same way.
+- **`lowess.cc`** — `solve_intercept()` (local linear fit), `histogram_kernel()`
+  and `interact_kernel()`. These turn the sums from `simd.cc` into estimates.
 
   The weights are computed in float but the normal-equation sums **must** be
   accumulated in double. `solve_intercept()` divides by
@@ -88,14 +107,16 @@ The library has three C++ source files:
   sparse windows and return fits that were not scale-equivariant.
 
 - **`inc/kernel.h`** — `GAUSS_CUTOFF`, `MAX_EXTRAPOLATION`, `COND_TOL` and
-  `gauss_kernel()`, shared by `lowess.cc` and `expectile.cc`. Every estimator
+  `gauss_kernel()`, shared by `lowess.cc`, `expectile.cc` and `simd.cc`. Every estimator
   has to agree on where the kernel stops and on when a fit is refused.
 - **`lowesslib.cc`** — Pybind11 bindings. All public API lives here: input
   validation, NaN handling, bin generation, and `parallel_apply()` which
   dispatches kernel calls across OpenMP threads.
 
 The key performance techniques:
-- AVX2 processes 8 floats in parallel per kernel evaluation
+- SIMD evaluates the kernel on 8 (AVX2) or 4 (NEON) floats at a time; the
+  tail of each array goes through scalar code, so tests that need the exact
+  scalar path (e.g. `test_smooth_avx_tail`) use fewer than 4 points
 - OpenMP parallelizes across the output interpolation points
 - Arrays larger than `MAX_SIZE` (100,000) are sub-sampled before sorting to
   avoid the O(n log n) bottleneck
