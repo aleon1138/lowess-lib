@@ -171,7 +171,7 @@ std::vector<array_t> drop_any_nans(const std::vector<array_t> &xy)
     std::vector<array_t> v_out;
     v_out.reserve(out.size());
     for (const auto &o: out) {
-        v_out.push_back(std::move(new_array_t(row, o.data())));
+        v_out.emplace_back(new_array_t(row, o.data()));
     }
     return v_out;
 }
