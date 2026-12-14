@@ -20,21 +20,29 @@ def generate_data(n):
     return x, y, z
 
 
+def kernel_u(x, x0, h):
+    """`u = (x0 - x)/h` formed in float32, exactly as the library forms it."""
+    return (np.float32(x0) - np.asarray(x, "f")) * (np.float32(1) / np.float32(h))
+
+
 def lowess_quantile_1(x, y, bins, tau, h):
 
-    def _loss(theta, x, y, tau):
-        w = np.exp(-0.5 * np.square(x))
-        e = theta[0] + theta[1] * x - y
+    def _loss(theta, u, w, y, tau):
+        e = theta[0] + theta[1] * u - y
         tau = np.where(e >= 0.0, 1.0 - tau, tau)
         return (tau * np.square(e * w)).mean()
 
     yi = np.zeros(len(bins))
     for i in range(len(bins)):
+        u = -kernel_u(x, bins[i], h)  # the slope's sign is irrelevant to the intercept
+        w = low1.kernel(u)  # the library's kernel weights, bit for bit
+        # SciPy's default stopping rule leaves ~5e-5 of error in the intercept
         res = scipy.optimize.minimize(
             _loss,
             x0=np.zeros(2),
-            args=((x - bins[i]) / h, y, tau),
+            args=(u.astype("f8"), w, y, tau),
             method="Nelder-Mead",
+            options={"xatol": 1e-9, "fatol": 1e-14, "maxiter": 4000},
         )
         yi[i] = res.x[0]
     return bins, yi
@@ -48,13 +56,13 @@ class TestLowess(unittest.TestCase):
 
     def test_smooth_avx_tail(self):
         # Fewer points than the narrowest SIMD width (4 for NEON, 8 for AVX2),
-        # so everything goes through the exact scalar tail of simd.cc.
+        # so everything goes through the scalar tail of simd.cc.
         x, y, z = generate_data(3)
 
         a = low1.smooth(x, y, bins=x, bandwidth=2.0)
         b = low2.smooth(x, y, bins=x, bandwidth=2.0)
 
-        self.assertTrue((a[1] - b[1]).std() < 1e-6)
+        self.assertTrue(np.abs(a[1] - b[1]).max() < 1e-6)
 
     def test_smooth_avx(self):
         x, y, z = generate_data(8 * 1252)
@@ -62,9 +70,11 @@ class TestLowess(unittest.TestCase):
         a = low1.smooth(x, y)
         b = low2.smooth(x, y)
 
-        # AVX implementation for `exp(x)` is only an approximation
-        self.assertTrue((a[0] - b[0]).std() < 1e-9)
-        self.assertTrue((a[1] - b[1]).std() < 1e-2)
+        # The Numba reference reproduces the library's kernel bit for bit, so
+        # only the order of summation differs
+        self.assertTrue(np.array_equal(a[0], b[0]))
+        self.assertTrue(np.array_equal(np.isnan(a[1]), np.isnan(b[1])))
+        self.assertTrue(np.nanmax(np.abs(a[1] - b[1])) < 1e-5)
 
     def test_smooth_sparse_tail(self):
         """
@@ -83,11 +93,13 @@ class TestLowess(unittest.TestCase):
 
         # Same estimator, accumulated in double, with the same guards
         m = np.isfinite(x) & np.isfinite(y)
-        xd, yd = x[m].astype("f8"), y[m].astype("f8")
+        xf, yd = x[m], y[m].astype("f8")
         ref = np.full(len(bins), np.nan)
         for i, x0 in enumerate(bins):
-            u = (x0 - xd) / h
-            w2 = np.where(u * u < 2 * low1.GAUSS_CUTOFF, np.exp(-u * u), 0.0)
+            uf = kernel_u(xf, x0, h)
+            w = low1.kernel(uf).astype("f")
+            w2 = (w * w).astype("f8")  # squared in float32, as the library does
+            u = uf.astype("f8")
             x00, x01, x11 = w2.sum(), (w2 * u).sum(), (w2 * u * u).sum()
             xy0, xy1 = (w2 * yd).sum(), (w2 * u * yd).sum()
             if x00 <= 0 or abs(x01 / x00) > low1.MAX_EXTRAPOLATION:
@@ -98,7 +110,7 @@ class TestLowess(unittest.TestCase):
 
         _, yi = low2.smooth(x, y, bins, bandwidth=h)
         self.assertTrue(np.array_equal(np.isnan(yi), np.isnan(ref)))
-        self.assertTrue(np.nanmax(np.abs(yi - ref)) < 1e-2)
+        self.assertTrue(np.nanmax(np.abs(yi - ref)) < 1e-6)
 
         # A local linear fit of data bounded by [0, 0.989] has no business
         # returning 3.4 anywhere on this grid.
@@ -181,8 +193,8 @@ class TestLowess(unittest.TestCase):
     def test_expectile_half_matches_smooth(self):
         """
         At `tau = 0.5` the asymmetric weight is constant, so the expectile is
-        the ordinary local linear fit. The two differ only in that `smooth()`
-        weights with the fast SIMD exp approximation.
+        the ordinary local linear fit: the same system with the same kernel
+        weights, solved by different code.
         """
         n = 50_000
         x = np.random.randn(n).astype("f")
@@ -191,7 +203,7 @@ class TestLowess(unittest.TestCase):
 
         _, a = low2.smooth(x, y, bins, bandwidth=0.3)
         _, b = low2.expectile(x, y, 0.5, bins, bandwidth=0.3)
-        self.assertTrue(np.abs(a - b).max() < 1e-2)
+        self.assertTrue(np.abs(a - b).max() < 1e-6)
 
     def test_extrapolation_is_nan(self):
         """
@@ -252,10 +264,10 @@ class TestLowess(unittest.TestCase):
         bins = np.linspace(0.1, 2.0, 20).astype("f")
         h = 0.3
 
-        # Python reference implementation
+        # Python reference implementation, with the library's kernel weights
         bi_ref = np.zeros(len(bins), dtype="f")
         for i, z0 in enumerate(bins):
-            w = np.exp(-0.5 * ((z0 - z) / h) ** 2).astype("f")
+            w = low1.kernel(kernel_u(z, z0, h)).astype("f")
             w2 = w * w
             xx = np.sum(x * x * w2)
             xy = np.sum(x * y * w2)
@@ -264,7 +276,8 @@ class TestLowess(unittest.TestCase):
         zi, bi = low2.interact(x, y, z, bins=bins, bandwidth=h)
 
         self.assertTrue(np.allclose(zi, bins))
-        self.assertTrue((bi - bi_ref).std() < 1e-2)
+        # `interact` accumulates in float, so allow for float32 round-off
+        self.assertTrue(np.abs(bi - bi_ref).max() < 1e-5 * np.abs(bi_ref).max())
 
     def test_expectile(self):
         x = np.random.randn(8 * 1234 + 7)
@@ -275,7 +288,24 @@ class TestLowess(unittest.TestCase):
         bins = np.linspace(-2, 2, 20)
         a = lowess_quantile_1(x, y, bins, 0.75, 0.1)
         b = lowess_quantile_2(x, y, bins, 0.75, 0.1)
-        self.assertTrue((a[1] - b[1]).std() < 1e-3)
+        self.assertTrue(np.abs(a[1] - b[1]).max() < 1e-6)
+
+    def test_histogram(self):
+        x = np.random.randn(1001).astype("f")
+        h = 0.3
+        step = 0.005
+        grid = np.arange(-8, 8, step).astype("f")
+        _, d = low2.histogram(x, grid, bandwidth=h)
+
+        # Same kernel weights, normalised by the kernel's actual mass
+        norm = len(x) * h * np.sqrt(2 * np.pi) * low1.KERNEL_MASS
+        ref = np.array([low1.kernel(kernel_u(x, g, h)).sum() for g in grid]) / norm
+        m = ref > 1e-6
+        self.assertTrue(np.abs(d[m] / ref[m] - 1).max() < 1e-5)
+
+        # A density integrates to 1. The fast exp() overestimates on average,
+        # so without the KERNEL_MASS correction this comes out at 1.0088.
+        self.assertTrue(abs(d.sum() * step - 1) < 1e-4)
 
 
 def benchmark():

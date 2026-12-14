@@ -1,7 +1,9 @@
 UNAME_S := $(shell uname -s)
 UNAME_M := $(shell uname -m)
 
-CXXFLAGS += -O3 -Wall -std=c++17 -fPIC
+# -ffp-contract=off: simd.cc relies on the scalar kernel rounding exactly like
+# the vector kernels, so the compiler must not fuse multiply-adds on its own.
+CXXFLAGS += -O3 -Wall -std=c++17 -fPIC -ffp-contract=off
 
 # SIMD backend (see simd.cc). AVX2+FMA must be enabled explicitly on x86_64;
 # NEON is part of the baseline arm64/aarch64 ISA and needs no flags.

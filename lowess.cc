@@ -46,7 +46,8 @@ float histogram_kernel(const float *x, float x0, float h, int n)
 {
     float s = histogram_sum(x, x0, h, n);
 
-    const float K0 = 0.3989422804014327f; // 1/sqrt(2*pi)
+    // 1/sqrt(2*pi), divided by the kernel's actual mass (see KERNEL_MASS)
+    const float K0 = 0.3989422804014327 / KERNEL_MASS;
     return K0 * s / (n * h);
 }
 

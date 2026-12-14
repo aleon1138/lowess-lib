@@ -44,7 +44,11 @@ python -m pytest tests/test_lowess.py::TestLowess::test_smooth_avx -v
 ```
 
 Tests compare the C++ extension against a Numba reference implementation
-(`ext/lowesslib_numba.py`) and SciPy for expectile regression.
+(`ext/lowesslib_numba.py`) and SciPy for expectile regression. Both references
+reproduce the library's kernel weights bit for bit (`lowesslib_numba.kernel()`), so the
+tolerances are at the level of float32 round-off (~1e-5 or tighter), not of
+the `exp()` approximation. If a test needs loosening, suspect a kernel
+mismatch first.
 
 `tests/test_lowess.py` also defines a `benchmark()` helper, which is not
 collected by pytest — import and call it directly to time `smooth()` against
@@ -62,19 +66,28 @@ The library has four C++ source files. All intrinsics are in `simd.cc`;
 `lowess.cc` and `expectile.cc` are platform-neutral and have no `#ifdef`s.
 
 - **`simd.cc`** / **`inc/simd.h`** — Every platform-specific line. `inc/simd.h`
-  declares the accumulator structs (`coeff_t`, `covar_t`, `wsum_t`) and one
-  function per hot loop (`intercept_sums()`, `histogram_sum()`,
-  `interact_sums()`, `expectile_sums()`). Each function covers the whole array:
-  a vector loop over the largest multiple of the SIMD width, then a scalar tail
-  using the exact `gauss_kernel()`. The backend is chosen at compile time:
-  AVX2+FMA (8 lanes), NEON (4 lanes), or scalar (`-DLOWESSLIB_NO_SIMD`, or
-  any other CPU). The module attribute `lowesslib._simd_backend` reports which.
+  declares the accumulator structs (`coeff_t`, `covar_t`, `wsum_t`,
+  `wmoment_t`) and one function per hot loop (`intercept_sums()`,
+  `histogram_sum()`, `interact_sums()`, `kernel_weights()`,
+  `expectile_sums()`). Each function covers the whole array: a vector loop
+  over the largest multiple of the SIMD width, then a scalar tail. The backend
+  is chosen at compile time: AVX2+FMA (8 lanes), NEON (4 lanes), or scalar
+  (`-DLOWESSLIB_NO_SIMD`, or any other CPU). The module attribute
+  `lowesslib._simd_backend` reports which.
 
-  Both vector backends approximate `exp()` with the same bit trick and the same
-  `FAST_EXP_SCALE`/`FAST_EXP_BIAS` constants. NEON's `vcvtnq_s32_f32` rounds
-  the same way as `_mm256_cvtps_epi32`, so AVX2 and NEON produce bit-identical
-  kernel weights. Any new backend must keep that, and must honour
-  `GAUSS_CUTOFF` the same way.
+  There is **one** Gaussian kernel, with a fast `exp()` that builds the IEEE-754
+  bit pattern of the result directly (`FAST_EXP_SCALE`/`FAST_EXP_BIAS`; error
+  -2.4%..+3.6%). `kernel_ps()` (AVX2), `kernel_f32x4()` (NEON) and the scalar
+  `kernel_f32()` perform the same float operations in the same order, so the
+  weights are **bit-identical** on every backend and in the scalar tail: no
+  result depends on the CPU or on `n % SIMD_WIDTH`. That holds only because
+  the build passes `-ffp-contract=off` (the compiler must not fuse the scalar
+  kernel's multiply-adds on its own) and because `nearbyint()`,
+  `_mm256_cvtps_epi32` and `vcvtnq_s32_f32` all round to nearest, ties to
+  even. A new backend must keep this, and must honour `GAUSS_CUTOFF` the same
+  way. A more accurate polynomial `exp()` was benchmarked and rejected: it is
+  1.6-2.6x slower in `smooth`, `histogram` and `interact`, and the fast
+  kernel's error is well below the statistical noise.
 - **`lowess.cc`** — `solve_intercept()` (local linear fit), `histogram_kernel()`
   and `interact_kernel()`. These turn the sums from `simd.cc` into estimates.
 
@@ -91,14 +104,20 @@ The library has four C++ source files. All intrinsics are in `simd.cc`;
   `MAX_EXTRAPOLATION` bounds `|x01/x00|`, the distance in bandwidths to the
   supporting data's centre of mass, which is also the factor amplifying any
   slope error; and `COND_TOL` bounds the cancellation in the denominator.
-  `ext/lowesslib_numba.py` mirrors all three and the tests compare against it,
-  so the constants must be kept in sync.
+  `ext/lowesslib_numba.py` mirrors all three, and the kernel itself bit for bit
+  (`_kernel()` for Numba, `kernel()` for NumPy). The tests compare against it
+  at float32 round-off, so the constants and the kernel must be kept in sync.
+
+  `histogram_kernel()` divides by `KERNEL_MASS` as well as `sqrt(2*pi)`: the
+  fast `exp()` overestimates on average, and the kernel holds 0.88% more mass
+  than a Gaussian. `test_histogram` checks that the density integrates to 1.
 - **`expectile.cc`** — Expectile regression by IRLS. The loss is convex and
   piecewise quadratic, so `expectile_sums()` fixes the asymmetric weights from
   the current residuals and `solve_normal_equations()` solves the resulting
   weighted least squares problem; it converges in ~5 passes. `tau = 0.5` makes
-  the weights constant, so it is the same system `solve_intercept()` solves and
-  is returned directly from the seed pass.
+  the weights constant, so it is the same system `solve_intercept()` solves,
+  with the same kernel weights (from `kernel_weights()`), and agrees with
+  `smooth()` to round-off. It is returned directly from the seed pass.
 
   The convergence test **must** stay relative — it is measured against the
   weighted RMS of `y` in the window. An absolute tolerance is really a
@@ -107,16 +126,19 @@ The library has four C++ source files. All intrinsics are in `simd.cc`;
   sparse windows and return fits that were not scale-equivariant.
 
 - **`inc/kernel.h`** — `GAUSS_CUTOFF`, `MAX_EXTRAPOLATION`, `COND_TOL` and
-  `gauss_kernel()`, shared by `lowess.cc`, `expectile.cc` and `simd.cc`. Every estimator
-  has to agree on where the kernel stops and on when a fit is refused.
+  `KERNEL_MASS`, shared by `lowess.cc`, `expectile.cc` and `simd.cc`. Every
+  estimator has to agree on where the kernel stops and on when a fit is
+  refused.
 - **`lowesslib.cc`** — Pybind11 bindings. All public API lives here: input
   validation, NaN handling, bin generation, and `parallel_apply()` which
   dispatches kernel calls across OpenMP threads.
 
 The key performance techniques:
 - SIMD evaluates the kernel on 8 (AVX2) or 4 (NEON) floats at a time; the
-  tail of each array goes through scalar code, so tests that need the exact
-  scalar path (e.g. `test_smooth_avx_tail`) use fewer than 4 points
+  tail of each array goes through the scalar twin of the same kernel.
+  `test_smooth_avx_tail` uses fewer than 4 points to cover the scalar-only path
+- `expectile()` computes its kernel weights once per bin with
+  `kernel_weights()`, then reuses them for every IRLS pass
 - OpenMP parallelizes across the output interpolation points
 - Arrays larger than `MAX_SIZE` (100,000) are sub-sampled before sorting to
   avoid the O(n log n) bottleneck

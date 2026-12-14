@@ -43,7 +43,8 @@ def _find_libomp():
 
 
 def _build_flags():
-    compile_args = ["-O3"]
+    # See Makefile for why -ffp-contract=off
+    compile_args = ["-O3", "-ffp-contract=off"]
     link_args = []
 
     # SIMD backend (see simd.cc). AVX2+FMA must be enabled explicitly on

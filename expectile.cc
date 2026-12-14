@@ -38,16 +38,8 @@ float solve_expectile(const float *x, const float *y, float x0,
         w_buf.resize(n);
     }
 
-    const float k = 1.0f / h;
-    double sw2 = 0.0, sw2u = 0.0;
-    for (int i = 0; i < n; ++i) {
-        double u = (x[i] - x0) * k;
-        double w = gauss_kernel(u);
-        u_buf[i] = u;
-        w_buf[i] = w;
-        sw2  += w * w;
-        sw2u += w * w * u;
-    }
+    wmoment_t m = kernel_weights(x, x0, h, n, u_buf.data(), w_buf.data());
+    const double sw2 = m.sw2, sw2u = m.sw2u;
 
     /*
      * Same reasoning as solve_intercept(): this reports the fit at `u = 0`, so
@@ -62,10 +54,9 @@ float solve_expectile(const float *x, const float *y, float x0,
 
     /*
      * Seed with ordinary weighted least squares, which is the `tau = 0.5`
-     * case. This is the same system solve_intercept() solves, so
-     * `expectile(tau=0.5)` and `smooth()` agree to ~3e-4 -- they differ only
-     * because solve_intercept() weights with the fast SIMD exp approximation
-     * while the kernel weights here come from exp() directly.
+     * case. This is the same system solve_intercept() solves, with the same
+     * kernel weights, so `expectile(tau=0.5)` and `smooth()` agree to
+     * rounding.
      */
     double a, b;
     wsum_t o = expectile_sums(y, u_buf.data(), w_buf.data(), n, 0.5f, 0.0f, 0.0f);

@@ -83,6 +83,20 @@ wsum_t expectile_sums(const float *y, const float *u, const float *w, int n,
 
 
 /*
+ * Kernel weights for a window at `x0`: writes `u = (x - x0)/h` and
+ * `w = kernel(u)` to `u_out`/`w_out`, and returns `sum(w*w)` and
+ * `sum(w*w*u)`, accumulated in double.
+ */
+struct wmoment_t {
+    double sw2;
+    double sw2u;
+};
+
+wmoment_t kernel_weights(const float *x, float x0, float h, int n,
+                         float *u_out, float *w_out);
+
+
+/*
  * Which backend simd.cc was compiled with: "avx2", "neon" or "scalar".
  */
 const char *simd_backend();

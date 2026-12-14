@@ -2,6 +2,8 @@
 LOWESS: Locally Weighted Scatter plot Smoothing
 """
 
+import math
+
 import numpy as np
 import numba
 
@@ -27,10 +29,48 @@ def _process_bins_array(x, bins):
     return x
 
 
-# Must match the constants in lowess.cc
+# Must match inc/kernel.h
 GAUSS_CUTOFF = 30.0
 MAX_EXTRAPOLATION = 3.0
 COND_TOL = 1e-12
+KERNEL_MASS = 1.008816093
+
+# Must match the fast exp() in simd.cc
+_FAST_EXP_SCALE = np.float32(12102203.1615614)  # (1 << 23) / log(2)
+_FAST_EXP_BIAS = (127 << 23) - 298765
+_F32_NEG_HALF = np.float32(-0.5)
+_F32_CUTOFF = np.float32(-GAUSS_CUTOFF)
+
+
+@numba.njit
+def _kernel(u):
+    """
+    Scalar twin of kernel_f32() in simd.cc, bit for bit. `u` must be a
+    float32. Returns the float32 weight as a float64 (exactly).
+
+    The fast exp() builds the IEEE-754 bit pattern of the result directly.
+    The pattern is decoded here with ldexp rather than reinterpreted: for
+    0 < -x <= GAUSS_CUTOFF it always encodes a normal float32.
+    """
+    x = _F32_NEG_HALF * (u * u)
+    if not x > _F32_CUTOFF:
+        return 0.0
+    bits = np.int64(np.rint(_FAST_EXP_SCALE * x)) + _FAST_EXP_BIAS
+    mantissa = 1.0 + (bits & 0x7FFFFF) / 8388608.0
+    return math.ldexp(mantissa, (bits >> 23) - 127)
+
+
+def kernel(u):
+    """
+    Array version of _kernel(): the library's kernel weights for float32 `u`,
+    via a direct bit-pattern reinterpretation. For use in tests.
+    """
+    u = np.asarray(u, dtype=np.float32)
+    x = _F32_NEG_HALF * (u * u)
+    keep = x > _F32_CUTOFF
+    x = np.maximum(x, _F32_CUTOFF)
+    bits = np.rint(_FAST_EXP_SCALE * x).astype(np.int32) + np.int32(_FAST_EXP_BIAS)
+    return np.where(keep, bits.view(np.float32), np.float32(0)).astype(np.float64)
 
 
 @numba.njit(parallel=True)
@@ -38,16 +78,18 @@ def _solve_intercept(x, y, x_out, h):
     assert len(x) == len(y), "input length mismatch"
     assert h > 0, "invalid bandwidth"
 
+    # `u` is formed in float32 exactly as simd.cc does, so the weights match
+    k = np.float32(1.0) / np.float32(h)
+
     # Bins the kernel refuses to fit stay NaN, matching the C++ kernel
     y_out = np.full(len(x_out), np.nan, dtype="f")
     for j in numba.prange(len(x_out)):
-        x00, x01, x11, xy0, xy1 = 0, 0, 0, 0, 0
+        x00, x01, x11, xy0, xy1 = 0.0, 0.0, 0.0, 0.0, 0.0
         for i in range(len(x)):
-            u = (x[i] - x_out[j]) / h
-            if u * u >= 2.0 * GAUSS_CUTOFF:  # kernel has compact support
-                continue
-            w = np.exp(-0.5 * u * u)
-            w2 = w * w
+            uf = (x_out[j] - x[i]) * k
+            w = np.float32(_kernel(uf))
+            w2 = np.float64(w * w)  # squared in float32, as in simd.cc
+            u = np.float64(uf)
             x00 += w2
             x01 += w2 * u
             x11 += w2 * u * u
@@ -94,6 +136,12 @@ def smooth(x, y, bins=100, bandwidth=None):
         Smoothed, interpolated values of `y` at `xi`.
     """
 
+    # Work in float32, as the library does, so `u` and `h` round identically
+    x = np.asarray(x, dtype="f")
+    y = np.asarray(y, dtype="f")
     x_out = _process_bins_array(x, bins)
-    h = bandwidth if bandwidth is not None else _interquartile_range(x) * 1.414
+    if bandwidth is None:
+        h = _interquartile_range(x) * np.float32(1.414)
+    else:
+        h = np.float32(bandwidth)
     return x_out, _solve_intercept(x, y, x_out, h)

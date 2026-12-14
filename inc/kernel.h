@@ -14,7 +14,7 @@
  * The Gaussian is truncated at exp(-GAUSS_CUTOFF), i.e. it has compact support
  * over |u| < sqrt(2*GAUSS_CUTOFF), about 7.75 bandwidths. Past that the weight
  * is below 1e-13 and contributes nothing to a well-posed fit, but keeping it
- * non-zero is actively harmful -- see _mm256_gauss_kernel_ps().
+ * non-zero is actively harmful -- see kernel_f32() in simd.cc.
  *
  * The SIMD and scalar paths must agree on this cutoff, or results will shift
  * depending on where an input happens to fall relative to a multiple of 8.
@@ -43,10 +43,15 @@
 #define COND_TOL 1e-12
 
 
-inline double gauss_kernel(double u)
-{
-    double uu = u * u;
-    return uu < 2.0 * GAUSS_CUTOFF? exp(-0.5 * uu) : 0.0;
-}
+/*
+ * Integral of the kernel relative to that of an exact Gaussian, sqrt(2*pi),
+ * for normalising histogram(). The fast exp() in simd.cc is off by
+ * -2.4%..+3.6% depending on its argument and overestimates on average, so
+ * the kernel holds 0.88% more mass than a Gaussian. This value comes from
+ * integrating the kernel in float64 over its support while reproducing its
+ * float32 arithmetic exactly (midpoint rule; 2e7 and 8e7 intervals agree to
+ * every digit shown). ext/lowesslib_numba.py carries the same constant.
+ */
+#define KERNEL_MASS 1.008816093
 
 #endif
