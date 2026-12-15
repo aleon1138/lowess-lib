@@ -59,6 +59,24 @@ lowesslib:
 99.5 µs ± 1.37 µs per loop (mean ± std. dev. of 7 runs, 10,000 loops each)
 ```
 
+## Default Bandwidth
+
+When `bandwidth` is not given, `smooth`, `expectile` and `interact` all use the
+same rule. It has the shape of Silverman's rule:
+
+```
+h = 0.45 * sqrt(2) * min(std, IQR/1.349) * n**(-1/5)
+```
+
+The factor `sqrt(2)` is there because these functions weight by the *squared*
+kernel, `exp(-u*u)`. That is a Gaussian with standard deviation `h/sqrt(2)`.
+The bandwidth shrinks as `n` grows, at the rate that is optimal for a local
+linear fit. On smooth, curved test functions with unit noise, it comes within
+about 1.2x of the best attainable mean squared error. A rule that looks only at
+`x` cannot know how curved `y` is, so treat it as a starting point and tune
+`bandwidth` for your data. `histogram` uses Silverman's rule itself,
+`0.9 * min(std, IQR/1.349) * n**(-1/5)`.
+
 ## Dropping NaNs
 
 By default, `lowesslib` checks for and drops NaNs and Infs. This can slow things

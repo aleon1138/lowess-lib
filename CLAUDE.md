@@ -133,6 +133,17 @@ The library has four C++ source files. All intrinsics are in `simd.cc`;
   validation, NaN handling, bin generation, and `parallel_apply()` which
   dispatches kernel calls across OpenMP threads.
 
+  Default bandwidths: `regression_bandwidth()` is shared by `smooth()`,
+  `expectile()` and `interact()`, so `expectile(tau=0.5)` matches `smooth()`
+  with defaults too. It is `0.45*sqrt(2) * robust_scale() * n^(-1/5)`, and
+  the `sqrt(2)` is there because those estimators square the kernel weights.
+  `histogram()` uses Silverman's `0.9 * robust_scale() * n^(-1/5)`, where
+  `robust_scale()` is `min(std, IQR/1.349)`. The constant 0.45 was chosen
+  against oracle-best bandwidths on curved test functions. The old fixed
+  `1.414*IQR` (smooth) and `0.2*IQR` (expectile and interact) did not shrink
+  with `n`, and the former was close to a global linear fit.
+  `ext/lowesslib_numba.py` mirrors the rule in `_regression_bandwidth()`.
+
 The key performance techniques:
 - SIMD evaluates the kernel on 8 (AVX2) or 4 (NEON) floats at a time; the
   tail of each array goes through the scalar twin of the same kernel.

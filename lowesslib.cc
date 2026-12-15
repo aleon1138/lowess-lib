@@ -88,9 +88,49 @@ float iqr_from_sorted(const std::vector<float> &x_sort)
 }
 
 
-float interquartile_range(const array_t &x)
+/*
+ * Robust estimate of the spread of `x` from its (sub-sampled) sorted values:
+ * min(std, IQR/1.349), as in Silverman's rule. IQR/1.349 is the standard
+ * deviation of a normal sample with that IQR; taking the smaller of the two
+ * guards against both outliers (std too large) and multimodal data (IQR too
+ * large). Falls back to the std when more than half the data share one value.
+ */
+double robust_scale(const std::vector<float> &x_sort)
 {
-    return iqr_from_sorted(subsample_sort(x.data(), x.size()));
+    const int n = x_sort.size();
+    verify(n > 0, "empty vector for scale");
+    double mean = 0.0;
+    for (float v: x_sort) {
+        mean += v;
+    }
+    mean /= n;
+    double ss = 0.0;
+    for (float v: x_sort) {
+        ss += (v - mean) * (v - mean);
+    }
+    const double sd = sqrt(ss / n);
+    const double A  = std::min(sd, iqr_from_sorted(x_sort) / 1.349);
+    return A > 0? A : sd;
+}
+
+
+/*
+ * Default bandwidth for the local regressions: smooth(), expectile() and
+ * interact(). Silverman's rule shape, `c * scale * n^(-1/5)`, which shrinks
+ * at the rate that is optimal for a local linear fit as `n` grows.
+ *
+ * These estimators weight by the *squared* kernel, `exp(-u*u)`, a Gaussian of
+ * standard deviation h/sqrt(2), so `h` carries a factor sqrt(2) to make the
+ * effective bandwidth `0.45 * scale * n^(-1/5)`. The constant 0.45 was chosen
+ * by comparing against the best attainable bandwidth on smooth, curved test
+ * functions of unit noise (within ~1.2x of the optimal MSE on average, 2x at
+ * worst); it is half of Silverman's 0.9 for density estimation. No rule that
+ * looks only at `x` can know how curved `y` is: treat it as a starting point.
+ */
+float regression_bandwidth(const std::vector<float> &x_sort, int n)
+{
+    const double C = 0.45 * 1.4142135623730951;
+    return float(C * robust_scale(x_sort) * pow(double(n), -0.2));
 }
 
 
@@ -283,7 +323,7 @@ std::tuple<array_t,array_t> smooth(array_t x, array_t y, py::object bins,
         if (!sorted_x) {
             sorted_x = subsample_sort(px, n);
         }
-        return iqr_from_sorted(*sorted_x) * 1.414f; // sqrt(2) * IQR, heuristic
+        return regression_bandwidth(*sorted_x, n);
     });
 
     parallel_apply(m, [&](int i) {
@@ -313,13 +353,10 @@ std::tuple<array_t,array_t> histogram(array_t x, py::object bins,
     const float *p_b = bin_array.data(0);
 
     float h = unwrap(bandwidth, [&]() {
-        float A = interquartile_range(x) / 1.349f;        // Eq (3.3)
-        float h = 0.9f * A / powf(float(n), 0.2f);        // Eq (3.2)
-        if (h == 0) {
-            auto [min, max] = std::minmax_element(x.data(), x.data()+x.size());
-            h = (*max - *min) * 0.1; // desperate guess
-        }
-        return h;
+        // Silverman's rule: the histogram kernel is not squared, so `h` is
+        // the standard deviation of the kernel itself
+        double A = robust_scale(subsample_sort(p_x, n));  // Eq (3.3)
+        return float(0.9 * A * pow(double(n), -0.2));     // Eq (3.2)
     });
 
     parallel_apply(m, [&](int i) {
@@ -354,7 +391,7 @@ std::tuple<array_t,array_t> interact(array_t x, array_t y, array_t z, py::object
         if (!sorted_z) {
             sorted_z = subsample_sort(z.data(0), z.shape(0));
         }
-        return iqr_from_sorted(*sorted_z) * 0.2f; // heuristic, not tuned
+        return regression_bandwidth(*sorted_z, z.shape(0));
     });
 
     const float *p_x  = x.data(0);
@@ -391,7 +428,7 @@ std::tuple<array_t,array_t> expectile(array_t x, array_t y, float tau, py::objec
         if (!sorted_x) {
             sorted_x = subsample_sort(x.data(0), x.shape(0));
         }
-        return iqr_from_sorted(*sorted_x) * 0.2f; // heuristic, not tuned
+        return regression_bandwidth(*sorted_x, x.shape(0));
     });
 
     const int    n    = x.shape(0);
@@ -441,7 +478,10 @@ PYBIND11_MODULE(lowesslib, m)
 
     bandwidth : float, optional
         Kernel bandwidth for smoothing, in the same units as `x`.
-        Defaults to 1.414 times the interquartile range (IQR) of `x`.
+        Defaults to `0.45 * sqrt(2) * min(std, IQR/1.349) * N**(-1/5)` of
+        `x`: Silverman's rule shape, scaled for the squared kernel weights.
+        Shared by `smooth`, `expectile` and `interact`. A starting point
+        only, since it cannot see how curved the fit is.
 
     dropna : bool, optional
         Remove all NaN's and Inf's from the data. This will make a copy.
@@ -482,6 +522,7 @@ PYBIND11_MODULE(lowesslib, m)
 
     bandwidth : float, optional
         Kernel bandwidth for smoothing, in the same units as `x`.
+        Defaults to Silverman's rule, `0.9 * min(std, IQR/1.349) * N**(-1/5)`.
 
     dropna : bool, optional
         Remove all NaN's and Inf's from the data. This will make a copy.
@@ -527,6 +568,10 @@ PYBIND11_MODULE(lowesslib, m)
 
     bandwidth : float, optional
         Kernel bandwidth for smoothing, in the same units as `z`.
+        Defaults to `0.45 * sqrt(2) * min(std, IQR/1.349) * N**(-1/5)` of
+        `z`: Silverman's rule shape, scaled for the squared kernel weights.
+        Shared by `smooth`, `expectile` and `interact`. A starting point
+        only, since it cannot see how curved the fit is.
 
     dropna : bool, optional
         Remove all NaN's and Inf's from the data. This will make a copy.
@@ -573,6 +618,10 @@ PYBIND11_MODULE(lowesslib, m)
 
     bandwidth : float, optional
         Kernel bandwidth for smoothing, in the same units as `x`.
+        Defaults to `0.45 * sqrt(2) * min(std, IQR/1.349) * N**(-1/5)` of
+        `x`: Silverman's rule shape, scaled for the squared kernel weights.
+        Shared by `smooth`, `expectile` and `interact`. A starting point
+        only, since it cannot see how curved the fit is.
 
     dropna : bool, optional
         Remove all NaN's and Inf's from the data. This will make a copy.

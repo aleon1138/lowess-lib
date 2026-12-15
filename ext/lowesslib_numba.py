@@ -19,6 +19,15 @@ def _interquartile_range(x):
     return x[n * 3 // 4] - x[n // 4]
 
 
+def _regression_bandwidth(x):
+    """Mirrors regression_bandwidth() in lowesslib.cc."""
+    xs = _subsample_sort(x)
+    sd = np.sqrt(np.mean((xs.astype("f8") - xs.astype("f8").mean()) ** 2))
+    a = min(sd, float(_interquartile_range(x)) / 1.349)
+    a = a if a > 0 else sd
+    return np.float32(0.45 * np.sqrt(2) * a * len(x) ** -0.2)
+
+
 def _process_bins_array(x, bins):
     if hasattr(bins, "__len__"):
         return np.array(bins, dtype="f").squeeze()
@@ -125,7 +134,7 @@ def smooth(x, y, bins=100, bandwidth=None):
 
     bandwidth : float, optional
         Kernel bandwidth for smoothing, in the same units as `x`.
-        Defaults to 1.41 times the interquartile range (IQR) of `x`.
+        Defaults to `0.45 * sqrt(2) * min(std, IQR/1.349) * N**(-1/5)`.
 
     Returns
     -------
@@ -141,7 +150,7 @@ def smooth(x, y, bins=100, bandwidth=None):
     y = np.asarray(y, dtype="f")
     x_out = _process_bins_array(x, bins)
     if bandwidth is None:
-        h = _interquartile_range(x) * np.float32(1.414)
+        h = _regression_bandwidth(x)
     else:
         h = np.float32(bandwidth)
     return x_out, _solve_intercept(x, y, x_out, h)

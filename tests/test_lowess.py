@@ -290,6 +290,41 @@ class TestLowess(unittest.TestCase):
         b = lowess_quantile_2(x, y, bins, 0.75, 0.1)
         self.assertTrue(np.abs(a[1] - b[1]).max() < 1e-6)
 
+    def test_default_bandwidths(self):
+        """
+        smooth(), expectile() and interact() share one default bandwidth,
+        0.45*sqrt(2) * min(std, IQR/1.349) * n^(-1/5), which shrinks with n.
+        histogram() uses Silverman's rule, 0.9 * min(std, IQR/1.349) * n^(-1/5).
+        """
+        x, y, z = generate_data(20_001)
+        h = low1._regression_bandwidth(x)
+
+        xs, ys = low2.smooth(x, y)
+        self.assertTrue(np.array_equal(ys, low2.smooth(x, y, bandwidth=h)[1], equal_nan=True))
+
+        # tau = 0.5 is smooth(), defaults included
+        _, ye = low2.expectile(x, y, 0.5)
+        self.assertTrue(np.array_equal(np.isnan(ye), np.isnan(ys)))
+        self.assertTrue(np.nanmax(np.abs(ye - ys)) < 1e-5)
+
+        hz = low1._regression_bandwidth(z)
+        a = low2.interact(x, y, z)[1]
+        b = low2.interact(x, y, z, bandwidth=hz)[1]
+        self.assertTrue(np.array_equal(a, b, equal_nan=True))
+
+        # The rule shrinks at the n^(-1/5) rate: 10x fewer points, ~1.58x wider
+        self.assertAlmostEqual(low1._regression_bandwidth(x[:2000]) / h,
+                               (len(x) / 2000) ** 0.2, delta=0.1)
+
+        # Bimodal: the std is the smaller scale, and Silverman takes the min
+        xb = (np.where(np.arange(20_000) % 2, -3, 3) + np.random.randn(20_000)).astype("f")
+        sd = xb.astype("f8").std()
+        self.assertTrue(sd < low1._interquartile_range(xb) / 1.349)
+        hb = np.float32(0.9 * sd * len(xb) ** -0.2)
+        a = low2.histogram(xb)[1]
+        b = low2.histogram(xb, bandwidth=hb)[1]
+        self.assertTrue(np.allclose(a, b, rtol=1e-5, atol=1e-7))
+
     def test_histogram(self):
         x = np.random.randn(1001).astype("f")
         h = 0.3
