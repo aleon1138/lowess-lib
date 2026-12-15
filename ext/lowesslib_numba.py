@@ -19,13 +19,13 @@ def _interquartile_range(x):
     return x[n * 3 // 4] - x[n // 4]
 
 
-def _regression_bandwidth(x):
+def _regression_bandwidth(x, dims=1):
     """Mirrors regression_bandwidth() in lowesslib.cc."""
     xs = _subsample_sort(x)
     sd = np.sqrt(np.mean((xs.astype("f8") - xs.astype("f8").mean()) ** 2))
     a = min(sd, float(_interquartile_range(x)) / 1.349)
     a = a if a > 0 else sd
-    return np.float32(0.45 * np.sqrt(2) * a * len(x) ** -0.2)
+    return np.float32(0.45 * np.sqrt(2) * a * len(x) ** (-1.0 / (dims + 4)))
 
 
 def _process_bins_array(x, bins):
@@ -75,7 +75,17 @@ def kernel(u):
     via a direct bit-pattern reinterpretation. For use in tests.
     """
     u = np.asarray(u, dtype=np.float32)
-    x = _F32_NEG_HALF * (u * u)
+    return kernel_sq(u * u)
+
+
+def kernel_sq(uu):
+    """
+    The library's kernel weights for a float32 squared radius `uu`, as
+    kernel_sq_f32() in simd.cc. kernel(u) is kernel_sq(u*u); forecast() passes
+    the sum of squares over its columns. For use in tests.
+    """
+    uu = np.asarray(uu, dtype=np.float32)
+    x = _F32_NEG_HALF * uu
     keep = x > _F32_CUTOFF
     x = np.maximum(x, _F32_CUTOFF)
     bits = np.rint(_FAST_EXP_SCALE * x).astype(np.int32) + np.int32(_FAST_EXP_BIAS)

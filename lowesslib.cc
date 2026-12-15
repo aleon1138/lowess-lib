@@ -16,6 +16,8 @@ float solve_intercept(const float *x, const float *y, float x0, float h, int n);
 float histogram_kernel(const float *x, float x0, float h, int n);
 float interact_kernel(const float *x, const float *y, const float *z, float z0, float h, int n);
 float solve_expectile(const float *x, const float *y, float x0, float h, float tau, int n);
+float solve_forecast(const float *X, int ldx, const float *y, int n, int m,
+                     const float *x0, const float *k);
 const char *simd_backend();  // simd.cc
 
 
@@ -56,6 +58,80 @@ array_t verify_1d_contiguous(array_t x, const char *label)
         throw std::invalid_argument(msg);
     }
     return x;
+}
+
+
+/*
+ * A matrix of shape (rows, columns). A one-dimensional array is taken as a
+ * single column. `array_t` is Fortran-ordered, so each column is contiguous
+ * and the leading dimension is the stride between columns.
+ */
+array_t verify_2d(array_t x, const char *label)
+{
+    char msg[120];
+    if (x.ndim() == 1) {
+        x = array_t::ensure(x.reshape({x.shape(0), py::ssize_t(1)}));
+    }
+    if (x.ndim() != 2) {
+        snprintf(msg, sizeof(msg), "`%s` is not one- or two-dimensional", label);
+        throw std::invalid_argument(msg);
+    }
+    if (x.shape(0) == 0 || x.shape(1) == 0) {
+        snprintf(msg, sizeof(msg), "`%s` is empty", label);
+        throw std::invalid_argument(msg);
+    }
+    // A dimension of length 1 may carry any stride: it is never stepped along
+    bool rows_ok = x.shape(0) == 1 || x.strides(0) == x.itemsize();
+    bool cols_ok = x.shape(1) == 1 || x.strides(1) % x.itemsize() == 0;
+    if (!rows_ok || !cols_ok) {
+        snprintf(msg, sizeof(msg), "`%s` is not column-contiguous", label);
+        throw std::invalid_argument(msg);
+    }
+    return x;
+}
+
+
+/*
+ * Drop the rows of `x` (a matrix from verify_2d) and `y` where any value is
+ * NaN or Inf. Returns copies; the matrix comes back with contiguous columns.
+ */
+std::pair<array_t,array_t> drop_nan_rows(const array_t &x, const array_t &y)
+{
+    const int n   = x.shape(0);
+    const int m   = x.shape(1);
+    const int ldx = x.strides(1) / x.itemsize();
+    const float *px = x.data();
+    const float *py = y.data();
+
+    std::vector<int> keep;
+    keep.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        float sum = py[i];
+        for (int j = 0; j < m; ++j) {
+            sum += px[(size_t)j*ldx + i];
+        }
+        if (std::isfinite(sum)) {
+            keep.push_back(i);
+        }
+    }
+
+    const int r = keep.size();
+    array_t x_out(std::vector<py::ssize_t> {r, m},
+                  std::vector<py::ssize_t> {sizeof(float), py::ssize_t(sizeof(float)) * r});
+    array_t y_out(r);
+    float *qx = x_out.mutable_data();
+    float *qy = y_out.mutable_data();
+    for (int j = 0; j < m; ++j) {
+        const float *src = px + (size_t)j*ldx;
+        float *dst = qx + (size_t)j*r;
+        for (int i = 0; i < r; ++i) {
+            dst[i] = src[keep[i]];
+        }
+    }
+    for (int i = 0; i < r; ++i) {
+        qy[i] = py[keep[i]];
+    }
+    return {x_out, y_out};
 }
 
 
@@ -126,11 +202,15 @@ double robust_scale(const std::vector<float> &x_sort)
  * functions of unit noise (within ~1.2x of the optimal MSE on average, 2x at
  * worst); it is half of Silverman's 0.9 for density estimation. No rule that
  * looks only at `x` can know how curved `y` is: treat it as a starting point.
+ *
+ * forecast() applies it to each of its `dims` columns, with the rate
+ * `n^(-1/(dims+4))` that is optimal for a local linear fit in that many
+ * dimensions. With one column this is the rule above, bit for bit.
  */
-float regression_bandwidth(const std::vector<float> &x_sort, int n)
+float regression_bandwidth(const std::vector<float> &x_sort, int n, int dims = 1)
 {
     const double C = 0.45 * 1.4142135623730951;
-    return float(C * robust_scale(x_sort) * pow(double(n), -0.2));
+    return float(C * robust_scale(x_sort) * pow(double(n), -1.0 / (dims + 4)));
 }
 
 
@@ -448,6 +528,80 @@ std::tuple<array_t,array_t> expectile(array_t x, array_t y, float tau, py::objec
 }
 
 
+array_t forecast(array_t x, array_t y, array_t xi, py::object bandwidth, bool dropna)
+{
+    x  = verify_2d(x, "x");
+    y  = verify_1d_contiguous(y, "y");
+    verify(x.shape(0) == y.shape(0), "`x` and `y` must have the same number of rows");
+
+    const int m = x.shape(1);
+
+    // A single query point may be given as a vector of length m
+    if (xi.ndim() == 1 && m > 1 && xi.shape(0) == m) {
+        xi = array_t::ensure(xi.reshape({py::ssize_t(1), py::ssize_t(m)}));
+    }
+    xi = verify_2d(xi, "xi");
+    verify(xi.shape(1) == m, "`xi` must have the same number of columns as `x`");
+
+    if (dropna) {
+        std::tie(x, y) = drop_nan_rows(x, y);
+        verify(x.shape(0) > 0, "no finite rows in `x` and `y`");
+    }
+
+    const int n    = x.shape(0);
+    const int k    = xi.shape(0);
+    const int ldx  = x.strides(1)  / x.itemsize();
+    const int ldxi = xi.strides(1) / xi.itemsize();
+
+    // One bandwidth per column: given, broadcast from a scalar, or by default
+    // the rule smooth() uses, per column (see regression_bandwidth())
+    std::vector<float> h(m);
+    if (bandwidth.is_none()) {
+        for (int j = 0; j < m; ++j) {
+            const float *col = x.data() + (size_t)j*ldx;
+            h[j] = regression_bandwidth(subsample_sort(col, n), n, m);
+        }
+    }
+    else if (py::isinstance<py::float_>(bandwidth) || py::isinstance<py::int_>(bandwidth)) {
+        std::fill(h.begin(), h.end(), bandwidth.cast<float>());
+    }
+    else {
+        array_t hb = array_t::ensure(bandwidth);
+        if (!hb) {
+            throw std::invalid_argument("`bandwidth` cannot be converted to ndarray");
+        }
+        hb = hb.squeeze();
+        verify(hb.ndim() <= 1 && hb.size() == m,
+               "`bandwidth` must be a scalar or have one entry per column of `x`");
+        std::copy(hb.data(), hb.data() + m, h.begin());
+    }
+
+    std::vector<float> kinv(m);
+    for (int j = 0; j < m; ++j) {
+        verify(h[j] > 0, "invalid bandwidth");
+        kinv[j] = 1.0f / h[j];
+    }
+
+    const float *p_x  = x.data();
+    const float *p_y  = y.data();
+    const float *p_xi = xi.data();
+
+    array_t yo(k);
+    float *p_yo = yo.mutable_data();
+
+    parallel_apply(k, [&](int i) {
+        // The query point is a row, strided across the columns of `xi`
+        std::vector<float> x0(m);
+        for (int j = 0; j < m; ++j) {
+            x0[j] = p_xi[(size_t)j*ldxi + i];
+        }
+        p_yo[i] = solve_forecast(p_x, ldx, p_y, n, m, x0.data(), kinv.data());
+    });
+
+    return yo;
+}
+
+
 PYBIND11_MODULE(lowesslib, m)
 {
     py::options options;
@@ -585,6 +739,59 @@ PYBIND11_MODULE(lowesslib, m)
         Estimated functional form of `f(z)` in the model `y = x * f(z)`.
         Bins whose local window holds too little data are returned as NaN.)pbdoc",
           py::arg("x"), py::arg("y"), py::arg("z"), py::arg("bins") = 100,
+          py::arg("bandwidth") = py::none(),
+          py::arg("dropna") = true);
+
+    //-------------------------------------------------------------------------
+
+    m.def("forecast", &forecast,
+          R"pbdoc(forecast(x, y, xi, bandwidth=None, dropna=True)
+
+    Non-parametric forecast by multivariate local linear regression.
+
+    At each query point the response is fitted, by kernel-weighted least
+    squares, as a linear function of all the columns of `x`, and the fit is
+    evaluated at that point. The weights are the library's Gaussian kernel of
+    the Euclidean distance after each column is divided by its bandwidth. For
+    time series, put lagged values (and any other predictors) in the columns
+    of `x`, the value to forecast in `y`, and the latest lags in `xi`.
+
+    With a single column this is the estimator of `smooth(x, y, bins=xi)`,
+    default bandwidth included, with the same weights, and agrees with it to
+    rounding.
+
+    Parameters
+    ----------
+    x : array_like, shape (N, M) or (N,)
+        Predictors, one row per observation. A vector is one predictor.
+
+    y : array_like, shape (N,)
+        Response.
+
+    xi : array_like, shape (K, M) or (K,)
+        Points at which to evaluate the fit. When `x` has M > 1 columns, a
+        vector of length M is taken as a single point.
+
+    bandwidth : float or sequence of M floats, optional
+        Kernel bandwidth per column, in the units of that column. A scalar
+        applies to every column, which only makes sense when they share a
+        scale. Defaults to `0.45 * sqrt(2) * min(std, IQR/1.349) *
+        N**(-1/(M+4))` per column: the default of `smooth`, at the rate for M
+        dimensions. It is only a starting point: tune it on held-out data.
+
+    dropna : bool, optional
+        Remove all rows of `x` and `y` holding a NaN or Inf. This will make a
+        copy.
+
+    Returns
+    -------
+    yi : ndarray, shape (K,)
+        The fitted response at each row of `xi`. A point is returned as NaN
+        when its window holds no data, when the data's centre of mass is more
+        than 3 bandwidths away (the fit would be an extrapolation), when the
+        data in the window do not span every column (the local slopes cannot
+        be estimated), or when the point itself has a NaN or Inf.)pbdoc",
+          py::arg("x"), py::arg("y"), py::arg("xi"),
           py::arg("bandwidth") = py::none(),
           py::arg("dropna") = true);
 

@@ -75,7 +75,7 @@ compile_args, link_args = _build_flags()
 ext_modules = [
     Pybind11Extension(
         "lowesslib",
-        sources=["lowess.cc", "lowesslib.cc", "expectile.cc", "simd.cc"],
+        sources=["lowess.cc", "lowesslib.cc", "expectile.cc", "forecast.cc", "simd.cc"],
         depends=["inc/kernel.h", "inc/simd.h"],
         extra_compile_args=compile_args,
         extra_link_args=link_args,

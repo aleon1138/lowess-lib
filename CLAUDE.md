@@ -7,8 +7,8 @@ code in this repository.
 
 **lowesslib** is a high-performance Python library for LOWESS (Locally Weighted
 Scatterplot Smoothing) implemented in C++17 with SIMD (AVX2/FMA on x86_64, NEON
-on arm64) and OpenMP parallelization. It exposes `smooth()`, `histogram()`, `interact()`, and
-`expectile()` to Python via pybind11.
+on arm64) and OpenMP parallelization. It exposes `smooth()`, `histogram()`, `interact()`,
+`expectile()` and `forecast()` to Python via pybind11.
 
 ## Build
 
@@ -62,21 +62,26 @@ make format   # runs astyle with project flags (-A4 -S -z2 -n -j)
 
 ## Architecture
 
-The library has four C++ source files. All intrinsics are in `simd.cc`;
-`lowess.cc` and `expectile.cc` are platform-neutral and have no `#ifdef`s.
+The library has five C++ source files. All intrinsics are in `simd.cc`;
+`lowess.cc`, `expectile.cc` and `forecast.cc` are platform-neutral and have no
+`#ifdef`s.
 
 - **`simd.cc`** / **`inc/simd.h`** — Every platform-specific line. `inc/simd.h`
   declares the accumulator structs (`coeff_t`, `covar_t`, `wsum_t`,
   `wmoment_t`) and one function per hot loop (`intercept_sums()`,
   `histogram_sum()`, `interact_sums()`, `kernel_weights()`,
-  `expectile_sums()`). Each function covers the whole array: a vector loop
-  over the largest multiple of the SIMD width, then a scalar tail. The backend
+  `expectile_sums()`, `forecast_weights()`, `weighted_dot()`). Each function
+  covers the whole array: a vector loop over the largest multiple of the SIMD
+  width, then a scalar tail. The backend
   is chosen at compile time: AVX2+FMA (8 lanes), NEON (4 lanes), or scalar
   (`-DLOWESSLIB_NO_SIMD`, or any other CPU). The module attribute
   `lowesslib._simd_backend` reports which.
 
-  There is **one** Gaussian kernel, with a fast `exp()` that builds the IEEE-754
-  bit pattern of the result directly (`FAST_EXP_SCALE`/`FAST_EXP_BIAS`; error
+  There is **one** Gaussian kernel, written on the squared radius
+  (`kernel_sq_f32()` / `kernel_sq_ps()` / `kernel_sq_f32x4()`): the 1-D
+  kernels pass `u*u`, `forecast_weights()` the sum of squares over columns.
+  It has a fast `exp()` that builds the IEEE-754 bit pattern of the result
+  directly (`FAST_EXP_SCALE`/`FAST_EXP_BIAS`; error
   -2.4%..+3.6%). `kernel_ps()` (AVX2), `kernel_f32x4()` (NEON) and the scalar
   `kernel_f32()` perform the same float operations in the same order, so the
   weights are **bit-identical** on every backend and in the scalar tail: no
@@ -125,10 +130,24 @@ The library has four C++ source files. All intrinsics are in `simd.cc`;
   carries, which is what made the previous Nelder-Mead solver quit early on
   sparse windows and return fits that were not scale-equivariant.
 
+- **`forecast.cc`** — `solve_forecast()`, multivariate local linear
+  regression for `forecast()`. `x` is column-major (the bindings take
+  Fortran-ordered arrays), and the kernel uses the Euclidean radius after each
+  column is divided by its own bandwidth. Rows go in blocks of
+  `FORECAST_BLOCK`, so the per-thread scratch space does not grow with `n`.
+  `forecast_weights()` writes `u` and `w*w` for a block, `weighted_dot()`
+  builds the Gram matrix of `[1, u, y]` in double, and the system is solved
+  in centred form by Cholesky. The guards generalize `solve_intercept()`:
+  `|ubar| > MAX_EXTRAPOLATION`, and every Cholesky pivot is checked against
+  `COND_TOL` times its uncentred second moment. With one column this is the
+  same test as `solve_intercept()`, so `forecast(x[:,None], ...)` matches
+  `smooth()` to round-off (`test_forecast_1d_matches_smooth`). The default
+  bandwidth is `regression_bandwidth()` per column at the rate
+  `n^(-1/(m+4))`, so with one column it is `smooth()`'s default exactly.
 - **`inc/kernel.h`** — `GAUSS_CUTOFF`, `MAX_EXTRAPOLATION`, `COND_TOL` and
-  `KERNEL_MASS`, shared by `lowess.cc`, `expectile.cc` and `simd.cc`. Every
-  estimator has to agree on where the kernel stops and on when a fit is
-  refused.
+  `KERNEL_MASS`, shared by `lowess.cc`, `expectile.cc`, `forecast.cc` and
+  `simd.cc`. Every estimator has to agree on where the kernel stops and on
+  when a fit is refused.
 - **`lowesslib.cc`** — Pybind11 bindings. All public API lives here: input
   validation, NaN handling, bin generation, and `parallel_apply()` which
   dispatches kernel calls across OpenMP threads.

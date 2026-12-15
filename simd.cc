@@ -45,8 +45,12 @@
 
 
 /*
- *  Scalar twin of the vector kernels below:
- *    w = exp(-0.5*u*u)  for 0.5*u*u < GAUSS_CUTOFF, else 0
+ *  Scalar twin of the vector kernels below, on the squared radius `uu`:
+ *    w = exp(-0.5*uu)  for 0.5*uu < GAUSS_CUTOFF, else 0
+ *
+ *  The one-dimensional kernels pass `uu = u*u`; forecast() passes the sum of
+ *  squares over its columns. Either way `uu` is formed before the kernel, so
+ *  the weights do not depend on which entry point produced them.
  *
  *  The kernel is truncated, not merely clamped: clamping alone would leave
  *  every distant point sharing one floor weight of exp(-30), which stops the
@@ -54,9 +58,8 @@
  *  into an unweighted global fit and return a confident-looking
  *  extrapolation. Truncated, such a window is empty and reports itself.
  */
-static inline float kernel_f32(float u)
+static inline float kernel_sq_f32(float uu)
 {
-    float uu = u * u;
     float x  = -0.5f * uu;
     if (!(x > -GAUSS_CUTOFF)) {
         return 0.0f;
@@ -71,12 +74,18 @@ static inline float kernel_f32(float u)
 }
 
 
+static inline float kernel_f32(float u)
+{
+    return kernel_sq_f32(u * u);
+}
+
+
 #if defined(SIMD_AVX2)
 
-static inline __m256 kernel_ps(__m256 u)
+static inline __m256 kernel_sq_ps(__m256 uu)
 {
     const __m256 cutoff = _mm256_set1_ps(-GAUSS_CUTOFF);
-    __m256 x = _mm256_mul_ps(_mm256_set1_ps(-0.5f), _mm256_mul_ps(u, u));
+    __m256 x = _mm256_mul_ps(_mm256_set1_ps(-0.5f), uu);
     __m256 keep = _mm256_cmp_ps(x, cutoff, _CMP_GT_OQ);
     x = _mm256_max_ps(x, cutoff);   // keeps the bit trick below in range
 
@@ -84,6 +93,12 @@ static inline __m256 kernel_ps(__m256 u)
     __m256i t = _mm256_add_epi32(_mm256_cvtps_epi32(p), _mm256_set1_epi32(FAST_EXP_BIAS));
     __m256  y = _mm256_castsi256_ps(t);
     return _mm256_and_ps(y, keep);
+}
+
+
+static inline __m256 kernel_ps(__m256 u)
+{
+    return kernel_sq_ps(_mm256_mul_ps(u, u));
 }
 
 
@@ -255,12 +270,62 @@ static wsum_t expectile_vec(const float *y_, const float *u_, const float *w_,
     return wsum_t {hsum(v00), hsum(v01), hsum(v11), hsum(vy0), hsum(vy1), hsum(vyy)};
 }
 
+
+/*
+ * Rows are the vector lanes and columns the inner loop, so every load is a
+ * contiguous run of one column. `rr` sums the squares in column order, with
+ * a separate multiply and add, exactly as the scalar tail does.
+ */
+static double fweights_vec(const float *X, int ldx, int n, int m,
+                           const float *x0, const float *k,
+                           float *u_out, int ldu, float *w2_out)
+{
+    __m256d sw2 = _mm256_setzero_pd();
+
+    for (int i = 0; i < n; i += 8) {
+        __m256 rr = _mm256_setzero_ps();
+        for (int j = 0; j < m; ++j) {
+            __m256 x = _mm256_loadu_ps(X + (size_t)j*ldx + i);
+            __m256 u = _mm256_mul_ps(_mm256_sub_ps(_mm256_set1_ps(x0[j]), x),
+                                     _mm256_set1_ps(k[j]));
+            _mm256_storeu_ps(u_out + (size_t)j*ldu + i, u);
+            rr = _mm256_add_ps(rr, _mm256_mul_ps(u, u));
+        }
+        __m256 w   = kernel_sq_ps(rr);
+        __m256 w2f = _mm256_mul_ps(w, w);
+        _mm256_storeu_ps(w2_out+i, w2f);
+        sw2 = _mm256_add_pd(sw2, widen(w2f, 0));
+        sw2 = _mm256_add_pd(sw2, widen(w2f, 1));
+    }
+    return hsum(sw2);
+}
+
+
+static double wdot_vec(const float *w_, const float *a_, const float *b_, int n)
+{
+    __m256d s = _mm256_setzero_pd();
+
+    for (int i = 0; i < n; i += 8) {
+        __m256 w = _mm256_loadu_ps(w_+i);
+        __m256 a = a_? _mm256_loadu_ps(a_+i) : _mm256_setzero_ps();
+        __m256 b = b_? _mm256_loadu_ps(b_+i) : _mm256_setzero_ps();
+        for (int half = 0; half < 2; ++half) {
+            __m256d t = widen(w, half);
+            if (a_) {
+                t = _mm256_mul_pd(t, widen(a, half));
+            }
+            s = b_? _mm256_fmadd_pd(t, widen(b, half), s) : _mm256_add_pd(s, t);
+        }
+    }
+    return hsum(s);
+}
+
 #elif defined(SIMD_NEON)
 
-static inline float32x4_t kernel_f32x4(float32x4_t u)
+static inline float32x4_t kernel_sq_f32x4(float32x4_t uu)
 {
     const float32x4_t cutoff = vdupq_n_f32(-GAUSS_CUTOFF);
-    float32x4_t x = vmulq_f32(vdupq_n_f32(-0.5f), vmulq_f32(u, u));
+    float32x4_t x = vmulq_f32(vdupq_n_f32(-0.5f), uu);
     uint32x4_t keep = vcgtq_f32(x, cutoff);
     x = vmaxq_f32(x, cutoff);   // keeps the bit trick below in range
 
@@ -268,6 +333,12 @@ static inline float32x4_t kernel_f32x4(float32x4_t u)
     int32x4_t   t = vaddq_s32(vcvtnq_s32_f32(p), vdupq_n_s32(FAST_EXP_BIAS));
     float32x4_t y = vreinterpretq_f32_s32(t);
     return vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(y), keep));
+}
+
+
+static inline float32x4_t kernel_f32x4(float32x4_t u)
+{
+    return kernel_sq_f32x4(vmulq_f32(u, u));
 }
 
 
@@ -422,6 +493,55 @@ static wsum_t expectile_vec(const float *y_, const float *u_, const float *w_,
     };
 }
 
+
+/*
+ * See fweights_vec() in the AVX2 section.
+ */
+static double fweights_vec(const float *X, int ldx, int n, int m,
+                           const float *x0, const float *k,
+                           float *u_out, int ldu, float *w2_out)
+{
+    float64x2_t sw2 = vdupq_n_f64(0.0);
+
+    for (int i = 0; i < n; i += 4) {
+        float32x4_t rr = vdupq_n_f32(0.0f);
+        for (int j = 0; j < m; ++j) {
+            float32x4_t x = vld1q_f32(X + (size_t)j*ldx + i);
+            float32x4_t u = vmulq_f32(vsubq_f32(vdupq_n_f32(x0[j]), x),
+                                      vdupq_n_f32(k[j]));
+            vst1q_f32(u_out + (size_t)j*ldu + i, u);
+            rr = vaddq_f32(rr, vmulq_f32(u, u));
+        }
+        float32x4_t w   = kernel_sq_f32x4(rr);
+        float32x4_t w2f = vmulq_f32(w, w);
+        vst1q_f32(w2_out+i, w2f);
+        sw2 = vaddq_f64(sw2, widen(w2f, 0));
+        sw2 = vaddq_f64(sw2, widen(w2f, 1));
+    }
+    return vaddvq_f64(sw2);
+}
+
+
+static double wdot_vec(const float *w_, const float *a_, const float *b_, int n)
+{
+    float64x2_t s = vdupq_n_f64(0.0);
+    const float32x4_t zero = vdupq_n_f32(0.0f);
+
+    for (int i = 0; i < n; i += 4) {
+        float32x4_t w = vld1q_f32(w_+i);
+        float32x4_t a = a_? vld1q_f32(a_+i) : zero;
+        float32x4_t b = b_? vld1q_f32(b_+i) : zero;
+        for (int half = 0; half < 2; ++half) {
+            float64x2_t t = widen(w, half);
+            if (a_) {
+                t = vmulq_f64(t, widen(a, half));
+            }
+            s = b_? vfmaq_f64(s, t, widen(b, half)) : vaddq_f64(s, t);
+        }
+    }
+    return vaddvq_f64(s);
+}
+
 #else
 
 /*
@@ -454,6 +574,19 @@ static wmoment_t weights_vec(const float *, float, float, int, float *, float *)
 static wsum_t expectile_vec(const float *, const float *, const float *, int, float, float, float)
 {
     return wsum_t {};
+}
+
+
+static double fweights_vec(const float *, int, int, int, const float *, const float *,
+                           float *, int, float *)
+{
+    return 0.0;
+}
+
+
+static double wdot_vec(const float *, const float *, const float *, int)
+{
+    return 0.0;
 }
 
 #endif
@@ -573,6 +706,46 @@ wsum_t expectile_sums(const float *y, const float *u, const float *w, int n,
         o.syy += wt * yi * yi;
     }
     return o;
+}
+
+
+double forecast_weights(const float *X, int ldx, int n, int m,
+                        const float *x0, const float *k,
+                        float *u_out, float *w2_out)
+{
+    int n0 = vector_head(n);
+    // The vector loop covers only the first n0 rows, but `u_out` has n of them
+    double sw2 = fweights_vec(X, ldx, n0, m, x0, k, u_out, n, w2_out);
+
+    for (int i = n0; i < n; ++i) {
+        float rr = 0.0f;
+        for (int j = 0; j < m; ++j) {
+            float u = (x0[j] - X[(size_t)j*ldx + i]) * k[j];
+            u_out[(size_t)j*n + i] = u;
+            rr += u * u;
+        }
+        float w  = kernel_sq_f32(rr);
+        float w2 = w * w;
+        w2_out[i] = w2;
+        sw2 += w2;
+    }
+    return sw2;
+}
+
+
+double weighted_dot(const float *w, const float *a, const float *b, int n)
+{
+    int n0 = vector_head(n);
+    double s = wdot_vec(w, a, b, n0);
+
+    for (int i = n0; i < n; ++i) {
+        double t = w[i];
+        if (a) {
+            t *= a[i];
+        }
+        s = b? std::fma(t, (double)b[i], s) : s + t;
+    }
+    return s;
 }
 
 

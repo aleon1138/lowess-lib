@@ -52,6 +52,46 @@ def lowess_quantile_2(x, y, bins, tau, h):
     return low2.expectile(x, y, tau, bins, h)
 
 
+def forecast_reference(X, y, Q, h):
+    """
+    The estimator of forecast(), in float64 NumPy, with the library's kernel
+    weights reproduced bit for bit: `u` and the squared radius are formed in
+    float32 in column order, as simd.cc forms them, and the same guards apply.
+    """
+    X = np.asarray(X, "f")
+    Q = np.asarray(Q, "f")
+    k = np.float32(1) / np.broadcast_to(np.asarray(h, "f"), (X.shape[1],))
+    y = np.asarray(y, "f8")
+    out = np.full(len(Q), np.nan)
+    for i, q in enumerate(Q):
+        U = (q[None, :] - X) * k[None, :]  # float32
+        rr = np.zeros(len(X), "f")
+        for j in range(X.shape[1]):
+            rr = rr + U[:, j] * U[:, j]
+        w = low1.kernel_sq(rr).astype("f")
+        w2 = (w * w).astype("f8")  # squared in float32, as the library does
+        U = U.astype("f8")
+
+        s0 = w2.sum()
+        if not s0 > 0:
+            continue
+        ubar = (w2[:, None] * U).sum(0) / s0
+        ybar = (w2 * y).sum() / s0
+        if np.sqrt(ubar @ ubar) > low1.MAX_EXTRAPOLATION:
+            continue
+        S = (w2[:, None] * U).T @ U / s0
+        C = S - np.outer(ubar, ubar)
+        c = (w2[:, None] * U).T @ y / s0 - ubar * ybar
+        # Same pivot test as the library's Cholesky
+        ok = True
+        for j in range(len(C)):
+            schur = C[j, j] - C[j, :j] @ np.linalg.solve(C[:j, :j], C[:j, j]) if j else C[0, 0]
+            ok &= schur > low1.COND_TOL * S[j, j]
+        if ok:
+            out[i] = ybar - ubar @ np.linalg.solve(C, c)
+    return out
+
+
 class TestLowess(unittest.TestCase):
 
     def test_smooth_avx_tail(self):
@@ -341,6 +381,157 @@ class TestLowess(unittest.TestCase):
         # A density integrates to 1. The fast exp() overestimates on average,
         # so without the KERNEL_MASS correction this comes out at 1.0088.
         self.assertTrue(abs(d.sum() * step - 1) < 1e-4)
+
+
+class TestForecast(unittest.TestCase):
+
+    def test_forecast_1d_matches_smooth(self):
+        """With one column, forecast() is smooth(): same weights, same guards."""
+        x, y, _ = generate_data(10_003)
+        bins = np.linspace(-4, 4, 81).astype("f")  # runs into the sparse tails
+        h = 0.3
+
+        _, ys = low2.smooth(x, y, bins, bandwidth=h)
+        yf = low2.forecast(x[:, None], y, bins[:, None], bandwidth=h)
+        self.assertEqual(yf.shape, ys.shape)
+        self.assertTrue(np.array_equal(np.isnan(yf), np.isnan(ys)))
+        self.assertTrue(np.nanmax(np.abs(yf - ys)) < 1e-5)
+
+        # Vectors are taken as a single column
+        self.assertTrue(np.array_equal(low2.forecast(x, y, bins, h), yf, equal_nan=True))
+
+
+    def test_forecast_reference(self):
+        rng = np.random.default_rng(1)
+        n = 8 * 512 * 2 + 5  # several row blocks, plus a scalar tail
+        X = rng.standard_normal((n, 3)).astype("f")
+        y = (np.sin(X[:, 0]) * X[:, 1] + 0.5 * X[:, 2] ** 2
+             + 0.1 * rng.standard_normal(n)).astype("f")
+        Q = np.vstack([rng.standard_normal((40, 3)) * 1.5,
+                       [[9, 9, 9], [4, 0, 0]]]).astype("f")
+        h = np.array([0.5, 0.7, 0.9], "f")
+
+        ref = forecast_reference(X, y, Q, h)
+        yf = low2.forecast(X, y, Q, bandwidth=h)
+        self.assertTrue(np.isnan(ref[-2]))  # nothing within reach
+        self.assertTrue(np.array_equal(np.isnan(yf), np.isnan(ref)))
+        self.assertTrue(np.nanmax(np.abs(yf - ref)) < 1e-5)
+
+    def test_forecast_scalar_tail(self):
+        # Fewer rows than the narrowest SIMD width: all scalar
+        rng = np.random.default_rng(2)
+        X = rng.standard_normal((3, 1)).astype("f")
+        y = rng.standard_normal(3).astype("f")
+        ref = forecast_reference(X, y, X, 2.0)
+        yf = low2.forecast(X, y, X, bandwidth=2.0)
+        self.assertTrue(np.abs(yf - ref).max() < 1e-6)
+
+    def test_forecast_reproduces_linear(self):
+        """A local *linear* fit reproduces a linear function exactly."""
+        rng = np.random.default_rng(3)
+        X = rng.standard_normal((5001, 3)).astype("f")
+        beta = np.array([0.5, -2.0, 1.0], "f")
+        y = (1.5 + X @ beta).astype("f")
+        Q = (rng.standard_normal((20, 3)) * 0.5).astype("f")
+
+        yf = low2.forecast(X, y, Q, bandwidth=[1.0, 2.0, 0.5])
+        self.assertTrue(np.abs(yf - (1.5 + Q @ beta)).max() < 1e-4)
+
+    def test_forecast_bandwidth_scaling(self):
+        """Rescaling a column together with its bandwidth changes nothing."""
+        rng = np.random.default_rng(4)
+        X = rng.standard_normal((4000, 2)).astype("f")
+        y = (np.tanh(X[:, 0]) + X[:, 1] ** 2 + rng.standard_normal(4000)).astype("f")
+        Q = rng.standard_normal((25, 2)).astype("f")
+        a = low2.forecast(X, y, Q, bandwidth=[0.5, 0.5])
+
+        s = np.array([1, 64], "f")  # a power of two, so u is unchanged exactly
+        b = low2.forecast(X * s, y, Q * s, bandwidth=[0.5, 32.0])
+        self.assertTrue(np.allclose(a, b, rtol=0, atol=1e-6))
+
+        # The default bandwidth scales with each column's IQR
+        a = low2.forecast(X, y, Q)
+        b = low2.forecast(X * s, y, Q * s)
+        self.assertTrue(np.allclose(a, b, rtol=0, atol=1e-6))
+
+    def test_forecast_default_bandwidth(self):
+        """The default of smooth(), per column, at the rate n^(-1/(m+4))."""
+        rng = np.random.default_rng(8)
+        X = (rng.standard_normal((3001, 2)) * [1.0, 5.0]).astype("f")
+        y = (np.sin(X[:, 0]) + 0.1 * X[:, 1]).astype("f")
+        Q = rng.standard_normal((15, 2)).astype("f")
+
+        h = [low1._regression_bandwidth(X[:, j].copy(), dims=2) for j in range(2)]
+        a = low2.forecast(X, y, Q)
+        b = low2.forecast(X, y, Q, bandwidth=h)
+        self.assertTrue(np.allclose(a, b, rtol=0, atol=1e-5))
+
+        # One column: forecast() and smooth() share the default exactly
+        x = X[:, 0].copy()
+        bins = np.linspace(-2, 2, 21).astype("f")
+        _, ys = low2.smooth(x, y, bins)
+        yf = low2.forecast(x, y, bins)
+        self.assertTrue(np.array_equal(np.isnan(yf), np.isnan(ys)))
+        self.assertTrue(np.nanmax(np.abs(yf - ys)) < 1e-5)
+
+    def test_forecast_far_query_is_nan(self):
+        rng = np.random.default_rng(5)
+        X = rng.standard_normal((2000, 2)).astype("f")
+        y = X.sum(1)
+        yf = low2.forecast(X, y, [[0, 0], [50, 0], [np.nan, 0]], bandwidth=0.5)
+        self.assertTrue(np.isfinite(yf[0]))
+        self.assertTrue(np.isnan(yf[1]) and np.isnan(yf[2]))
+
+        # A single point may be given as a vector
+        self.assertEqual(low2.forecast(X, y, [0.1, 0.2], bandwidth=0.5).shape, (1,))
+
+    def test_forecast_underdetermined_is_nan(self):
+        """Three points cannot fit an intercept and three slopes."""
+        rng = np.random.default_rng(6)
+        X = rng.standard_normal((3, 3)).astype("f")
+        y = rng.standard_normal(3).astype("f")
+        self.assertTrue(np.isnan(low2.forecast(X, y, X, bandwidth=5.0)).all())
+
+    def test_forecast_dropna(self):
+        rng = np.random.default_rng(7)
+        X = rng.standard_normal((3000, 2)).astype("f")
+        y = (X[:, 0] * X[:, 1]).astype("f")
+        Q = rng.standard_normal((10, 2)).astype("f")
+        clean = low2.forecast(X, y, Q, bandwidth=0.6)
+
+        Xn, yn = X.copy(), y.copy()
+        Xn[::7, 1] = np.nan
+        yn[::11] = np.inf
+        keep = np.isfinite(Xn).all(1) & np.isfinite(yn)
+        a = low2.forecast(Xn, yn, Q, bandwidth=0.6)
+        b = low2.forecast(X[keep], y[keep], Q, bandwidth=0.6)
+        self.assertTrue(np.array_equal(a, b))
+        self.assertFalse(np.array_equal(a, clean))
+
+    def test_forecast_output_length(self):
+        # The prototype sized the output by len(x), not len(xi)
+        X = np.random.randn(500, 2).astype("f")
+        y = X[:, 0]
+        self.assertEqual(low2.forecast(X, y, X[:7], bandwidth=1.0).shape, (7,))
+        self.assertEqual(low2.forecast(X, y, np.asfortranarray(X[:7]), 1.0).shape, (7,))
+
+    def test_forecast_validation(self):
+        X = np.random.randn(100, 2).astype("f")
+        y = X[:, 0]
+        with self.assertRaises(ValueError):
+            low2.forecast(X, y, np.zeros((5, 3)))   # column count
+        with self.assertRaises(ValueError):
+            low2.forecast(X, y[:-1], X)             # row count
+        with self.assertRaises(ValueError):
+            low2.forecast(X, y, X, bandwidth=[1.0, 1.0, 1.0])
+        with self.assertRaises(ValueError):
+            low2.forecast(X, y, X, bandwidth=[1.0, 0.0])
+        with self.assertRaises(ValueError):
+            low2.forecast(X, y, X, bandwidth=-1.0)
+        with self.assertRaises(ValueError):
+            low2.forecast(np.zeros((0, 2)), np.zeros(0), X)
+        with self.assertRaises(ValueError):
+            low2.forecast(np.zeros((4, 2, 2)), np.zeros(4), X)
 
 
 def benchmark():

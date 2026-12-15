@@ -97,6 +97,29 @@ wmoment_t kernel_weights(const float *x, float x0, float h, int n,
 
 
 /*
+ * Kernel weights for a multivariate window at `x0`, used by forecast().
+ *
+ * `X` is column-major: column `j` starts at `X + j*ldx` and holds `n` rows.
+ * `k` holds the reciprocal bandwidth of each of the `m` columns. Writes
+ * `u = (x0 - X)*k` to `u_out` (column-major, column stride `n`) and the
+ * squared kernel weight `w*w` of the squared radius `sum_j u_j^2` to `w2_out`.
+ * Returns `sum(w*w)` in double.
+ *
+ * With `m = 1` the weights are bit-identical to those of intercept_sums().
+ */
+double forecast_weights(const float *X, int ldx, int n, int m,
+                        const float *x0, const float *k,
+                        float *u_out, float *w2_out);
+
+
+/*
+ * `sum(w*a*b)`, accumulated in double. A null `a` or `b` stands for a vector
+ * of ones, so `weighted_dot(w, a, nullptr, n)` is `sum(w*a)`.
+ */
+double weighted_dot(const float *w, const float *a, const float *b, int n);
+
+
+/*
  * Which backend simd.cc was compiled with: "avx2", "neon" or "scalar".
  */
 const char *simd_backend();
