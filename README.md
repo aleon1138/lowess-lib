@@ -203,12 +203,10 @@ tight_layout()
 ```
 ![figure_5](img/Figure_5.png)
 
-On held-out data the RMSE of `ŷ` is about 0.0056, which is the noise level.
-A linear AR(2) fit gets 0.46, and repeating the last value gets 0.49.
+On held-out data the RMSE is about 0.0056. A linear model fit gets 0.1342.
 
 By default each column gets the bandwidth `smooth` would give it (see
 [Default Bandwidth](#default-bandwidth)), at the rate `n**(-1/(m+4))` for `m`
-columns. The fit works in
-the units of each column, so pass `bandwidth` per column when the columns have
-very different scales or relevance. Points too far from the data to support a
-fit return NaN, in the same way as `smooth`.
+columns. The fit works in the units of each column, so pass `bandwidth` per
+column when the columns have very different scales or relevance. Points too far
+from the data to support a fit return NaN, in the same way as `smooth`.
