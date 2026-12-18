@@ -175,26 +175,35 @@ tight_layout()
 
 ### Non-parametric Forecasting
 
-`forecast` fits a *multivariate* local linear regression: at each query point,
+`forecast` fits a multivariate local linear regression: at each query point,
 `y` is fitted by kernel-weighted least squares as a linear function of every
 column of `x`. Put lagged values in the columns, and it forecasts a time
 series without assuming a functional form. With a single column it is the
 same estimator as `smooth`.
 
 ```python
-# A nonlinear autoregression: the next value depends on the last two
-z = np.zeros(20_000)
-for t in range(2, len(z)):
-    z[t] = 2.5 * z[t-1] * np.exp(-z[t-1]**2) - 0.3 * z[t-2] + 0.3 * np.random.randn()
+from reservoirpy.datasets import mackey_glass
+from numpy.lib.stride_tricks import sliding_window_view
 
-X = np.column_stack([z[1:-1], z[:-2]])   # lags 1 and 2
-y = z[2:]                                # the value to forecast
-train, test = slice(0, 15_000), slice(15_000, None)
+# Load a chaotic time-series
+mg = mackey_glass(1000).ravel()
 
-yhat = lowesslib.forecast(X[train], y[train], X[test])
+# Create a view with lags: 0, 6, 12, 18, 24
+Xy = sliding_window_view(mg, 25)[:, ::6]
+X, y = Xy[:,:-1], Xy[:,-1]
+
+n = len(X)//2 # split into in/out sample datasets
+ŷ = np.full_like(y, np.nan)
+ŷ[n:] = lowesslib.forecast(X[:n], y[:n], X[n:])
+
+figure(figsize=(5,3.5))
+plot(y)
+plot(ŷ, color='r', alpha=.5)
+tight_layout()
 ```
+![figure_5](img/Figure_5.png)
 
-On held-out data the RMSE of `yhat` is about 0.30, which is the noise level.
+On held-out data the RMSE of `ŷ` is about 0.0056, which is the noise level.
 A linear AR(2) fit gets 0.46, and repeating the last value gets 0.49.
 
 By default each column gets the bandwidth `smooth` would give it (see
